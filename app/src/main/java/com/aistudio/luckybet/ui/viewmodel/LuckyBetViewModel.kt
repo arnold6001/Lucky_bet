@@ -2,13 +2,13 @@ package com.aistudio.luckybet.ui.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.aistudio.luckybet.data.firebase.LuckyBetRepository
 import com.aistudio.luckybet.data.model.AviatorHistoryItem
 import com.aistudio.luckybet.data.model.AviatorHourlyMood
 import com.aistudio.luckybet.data.model.AviatorTheme
 import com.aistudio.luckybet.data.model.BetStatus
 import com.aistudio.luckybet.data.model.FootballMatch
 import com.aistudio.luckybet.data.model.GamePhase
-import com.aistudio.luckybet.data.model.MatchStatus
 import com.aistudio.luckybet.data.model.PendingDeposit
 import com.aistudio.luckybet.data.model.PlacedSportsBet
 import com.aistudio.luckybet.data.model.PlayerBetConfig
@@ -24,11 +24,14 @@ import com.aistudio.luckybet.data.network.LiveFootballClient
 import com.aistudio.luckybet.data.network.MpesaDarajaClient
 import com.aistudio.luckybet.data.util.ProvablyFair
 import com.aistudio.luckybet.ui.components.aviator.MyFlightRecord
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -44,20 +47,16 @@ data class LuckyBetUiState(
     val theme: AviatorTheme = AviatorTheme.CLASSIC_RED,
     val isMuted: Boolean = false,
     val user: UserAccount = UserAccount(
-        phoneNumber = "0712345678",
-        username = "LuckyPlayer_254",
+        phoneNumber = "",
+        username = "LuckyPlayer",
         balance = 100.0
     ),
-    val transactions: List<WalletTransaction> = listOf(
-        WalletTransaction(
-            id = "tx-welcome",
-            type = TransactionType.BONUS,
-            amount = 100.0,
-            balanceAfter = 100.0,
-            description = "Welcome Free Bonus (100 KES)",
-            timestamp = System.currentTimeMillis() - 3600000
-        )
-    ),
+    val transactions: List<WalletTransaction> = emptyList(),
+    // Cloud Auth & Admin State
+    val isVerifiedAdmin: Boolean = false,
+    val currentUserEmail: String = "",
+    val adminStatusMessage: String? = null,
+    val databaseError: String? = null,
     // Aviator
     val phase: GamePhase = GamePhase.WAITING,
     val currentMultiplier: Double = 1.0,
@@ -72,8 +71,11 @@ data class LuckyBetUiState(
     val bet2: PlayerBetConfig = PlayerBetConfig(amount = 50.0, autoCashoutMultiplier = 3.0),
     val simPlayers: List<SimulatedPlayer> = emptyList(),
     val myFlightHistory: List<MyFlightRecord> = emptyList(),
-    // Sports
+    // Real-time Sports
     val matches: List<FootballMatch> = emptyList(),
+    val matchesLastUpdatedMillis: Long = 0L,
+    val isRefreshingMatches: Boolean = false,
+    val isLiveFeedConnected: Boolean = false,
     val activeSlip: List<SlipSelection> = emptyList(),
     val placedSportsBets: List<PlacedSportsBet> = emptyList(),
     // Direct Paybill STK Push & Mandatory 2FA Withdrawal OTP
@@ -91,23 +93,45 @@ data class LuckyBetUiState(
     val isAccountOpen: Boolean = false
 )
 
-class LuckyBetViewModel : ViewModel() {
+class LuckyBetViewModel(
+    private val repository: LuckyBetRepository,
+    private val currentUserId: String,
+    private val currentUserEmail: String,
+    private val currentUserDisplayName: String?
+) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(LuckyBetUiState())
+    private val isAdmin = repository.isCurrentUserVerifiedAdmin()
+
+    private val _uiState = MutableStateFlow(
+        LuckyBetUiState(
+            isVerifiedAdmin = isAdmin,
+            currentUserEmail = currentUserEmail,
+            user = UserAccount(
+                phoneNumber = "",
+                username = currentUserDisplayName?.takeIf { it.isNotBlank() }
+                    ?: currentUserEmail.substringBefore("@").ifBlank { "LuckyPlayer" },
+                balance = 100.0,
+                uid = currentUserId,
+                email = currentUserEmail,
+                role = if (isAdmin) "ADMIN" else "USER"
+            )
+        )
+    )
     val uiState: StateFlow<LuckyBetUiState> = _uiState.asStateFlow()
 
     private var flightJob: Job? = null
-    private var sportsJob: Job? = null
+    private var sportsPollingJob: Job? = null
     private var stkTimerJob: Job? = null
     private var otpTimerJob: Job? = null
     private var smsBannerJob: Job? = null
     private var forcedMultiplier: Double? = null
+    private var lastForcedConfigTimestamp: Long = 0L
 
     init {
         initInitialData()
-        loadRealFootballMatches()
+        initializeCloudSession()
         startAviatorGameLoop()
-        startSportsSimulation()
+        startRealtimeSportsPolling()
         startHourlyMoodWatcher()
     }
 
@@ -123,24 +147,179 @@ class LuckyBetViewModel : ViewModel() {
             AviatorHistoryItem("h8", 8428, 22.40, System.currentTimeMillis() - 5000, "5561a09cb1...22c")
         )
 
-        val initialUsers = listOf(
-            UserAccount("0712345678", "LuckyPlayer_254", 100.0)
-        )
-
         _uiState.update {
             it.copy(
                 history = initialHistory,
-                registeredUsers = initialUsers,
                 hourlyMood = ProvablyFair.getCurrentHourMood(),
                 minutesToShift = ProvablyFair.getMinutesToShift()
             )
         }
     }
 
-    private fun loadRealFootballMatches() {
+    private fun initializeCloudSession() {
         viewModelScope.launch {
-            val todaysMatches = LiveFootballClient.fetchTodaysRealMatches()
-            _uiState.update { it.copy(matches = todaysMatches) }
+            val profileResult = repository.ensureUserProfile(
+                email = currentUserEmail,
+                displayName = currentUserDisplayName
+            )
+            profileResult.onSuccess { account ->
+                _uiState.update { it.copy(user = account, databaseError = null) }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(databaseError = err.localizedMessage ?: "Failed to load cloud profile.")
+                }
+            }
+        }
+
+        // Observe own cloud profile
+        viewModelScope.launch {
+            repository.observeOwnProfile(currentUserId)
+                .catch { error ->
+                    val fsError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (fsError == null && error is CancellationException) throw error
+                    _uiState.update {
+                        it.copy(databaseError = fsError?.localizedMessage ?: error.localizedMessage ?: "Profile sync error")
+                    }
+                }
+                .collect { account ->
+                    if (account != null) {
+                        _uiState.update { it.copy(user = account) }
+                    }
+                }
+        }
+
+        // Observe own immutable transaction ledger
+        viewModelScope.launch {
+            repository.observeOwnTransactions(currentUserId)
+                .catch { error ->
+                    val fsError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (fsError == null && error is CancellationException) throw error
+                    _uiState.update {
+                        it.copy(databaseError = fsError?.localizedMessage ?: error.localizedMessage ?: "Ledger sync error")
+                    }
+                }
+                .collect { txs ->
+                    _uiState.update { it.copy(transactions = txs) }
+                }
+        }
+
+        // Observe pending deposits (admin sees all users; players see their own)
+        viewModelScope.launch {
+            repository.observePendingDeposits(currentUserId, isAdmin)
+                .catch { error ->
+                    val fsError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (fsError == null && error is CancellationException) throw error
+                    _uiState.update {
+                        it.copy(
+                            adminStatusMessage = if (isAdmin) {
+                                "Deposit queue error: ${fsError?.localizedMessage ?: error.localizedMessage}"
+                            } else null
+                        )
+                    }
+                }
+                .collect { deps ->
+                    _uiState.update { it.copy(pendingDeposits = deps) }
+                }
+        }
+
+        // Observe global game config (RTP, Mood, Forced Flight)
+        viewModelScope.launch {
+            repository.observeGameConfig(currentUserId)
+                .catch { error ->
+                    val fsError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (fsError == null && error is CancellationException) throw error
+                }
+                .collect { cfg ->
+                    if (cfg != null) {
+                        val mood = runCatching { AviatorHourlyMood.valueOf(cfg.hourlyMood) }
+                            .getOrDefault(AviatorHourlyMood.FAIR)
+                        val updatedAtMs = cfg.updatedAt?.toDate()?.time ?: 0L
+                        if (cfg.forcedMultiplier != null && cfg.forcedMultiplier > 1.0 && updatedAtMs > lastForcedConfigTimestamp) {
+                            lastForcedConfigTimestamp = updatedAtMs
+                            forcedMultiplier = cfg.forcedMultiplier
+                        }
+                        _uiState.update {
+                            it.copy(
+                                rtpRate = cfg.rtpRate.coerceIn(0.85, 0.99),
+                                hourlyMood = mood,
+                                isAutoMood = cfg.autoMood
+                            )
+                        }
+                    }
+                }
+        }
+
+        // Admin-only: observe ALL registered users in real time
+        if (isAdmin) {
+            viewModelScope.launch {
+                repository.observeAllUsers()
+                    .catch { error ->
+                        val fsError = generateSequence(error) { it.cause }
+                            .filterIsInstance<FirebaseFirestoreException>()
+                            .firstOrNull()
+                        if (fsError == null && error is CancellationException) throw error
+                        _uiState.update {
+                            it.copy(
+                                adminStatusMessage = "User directory error: ${fsError?.localizedMessage ?: error.localizedMessage}"
+                            )
+                        }
+                    }
+                    .collect { users ->
+                        _uiState.update { it.copy(registeredUsers = users) }
+                    }
+            }
+        }
+    }
+
+    // =========================================================================
+    // REAL-TIME FOOTBALL SCOREBOARD POLLING (ESPN Live Feeds)
+    // =========================================================================
+    private fun startRealtimeSportsPolling() {
+        sportsPollingJob?.cancel()
+        sportsPollingJob = viewModelScope.launch {
+            while (isActive) {
+                fetchMatchesNow()
+                delay(20_000L)
+            }
+        }
+    }
+
+    fun refreshLiveMatches() {
+        if (_uiState.value.isRefreshingMatches) return
+        viewModelScope.launch {
+            fetchMatchesNow()
+        }
+    }
+
+    private suspend fun fetchMatchesNow() {
+        _uiState.update { it.copy(isRefreshingMatches = true) }
+        try {
+            val snapshot = LiveFootballClient.fetchLiveMatchesSnapshot()
+            _uiState.update {
+                it.copy(
+                    matches = snapshot.matches,
+                    matchesLastUpdatedMillis = snapshot.fetchedAtMillis,
+                    isLiveFeedConnected = snapshot.isLiveFeedConnected,
+                    isRefreshingMatches = false
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            _uiState.update {
+                it.copy(
+                    isRefreshingMatches = false,
+                    isLiveFeedConnected = false
+                )
+            }
         }
     }
 
@@ -185,7 +364,8 @@ class LuckyBetViewModel : ViewModel() {
                 }
 
                 val newRound = _uiState.value.roundNumber + 1
-                val targetCrash = forcedMultiplier ?: run {
+                val consumedForced = forcedMultiplier
+                val targetCrash = consumedForced ?: run {
                     val (mult, _) = ProvablyFair.generateCrashPoint(
                         _uiState.value.rtpRate,
                         if (_uiState.value.isAutoMood) _uiState.value.hourlyMood else null
@@ -193,6 +373,17 @@ class LuckyBetViewModel : ViewModel() {
                     mult
                 }
                 forcedMultiplier = null
+                if (consumedForced != null && isAdmin) {
+                    val st = _uiState.value
+                    viewModelScope.launch {
+                        repository.adminUpdateGameConfig(
+                            rtpRate = st.rtpRate,
+                            hourlyMood = st.hourlyMood,
+                            autoMood = st.isAutoMood,
+                            forcedMultiplier = null
+                        )
+                    }
+                }
 
                 val seedHash = ProvablyFair.sha256("round_${newRound}_mult_${targetCrash}_${System.currentTimeMillis()}")
 
@@ -251,10 +442,14 @@ class LuckyBetViewModel : ViewModel() {
                     }
 
                     autoWin1?.let { w ->
-                        recordTx(TransactionType.AVIATOR_WIN, w, "Auto Cashout #1", _uiState.value.user.balance)
+                        val usr = _uiState.value.user
+                        persistUserBalance(usr)
+                        recordTx(TransactionType.AVIATOR_WIN, w, "Auto Cashout #1", usr.balance)
                     }
                     autoWin2?.let { w ->
-                        recordTx(TransactionType.AVIATOR_WIN, w, "Auto Cashout #2", _uiState.value.user.balance)
+                        val usr = _uiState.value.user
+                        persistUserBalance(usr)
+                        recordTx(TransactionType.AVIATOR_WIN, w, "Auto Cashout #2", usr.balance)
                     }
 
                     if (currentMult >= targetCrash) break
@@ -305,37 +500,6 @@ class LuckyBetViewModel : ViewModel() {
         }
     }
 
-    private fun startSportsSimulation() {
-        sportsJob?.cancel()
-        sportsJob = viewModelScope.launch {
-            while (isActive) {
-                delay(15000)
-                _uiState.update { state ->
-                    val updated = state.matches.mapNotNull { m ->
-                        if (m.status != MatchStatus.LIVE) return@mapNotNull m
-                        val newMin = m.minute + 1
-                        if (newMin >= 90) {
-                            null // Remove finished matches so only live/upcoming fixtures show
-                        } else {
-                            var homeS = m.homeScore
-                            var awayS = m.awayScore
-                            if (Random.nextDouble() < 0.03) {
-                                if (Random.nextBoolean()) homeS++ else awayS++
-                            }
-                            m.copy(
-                                minute = newMin,
-                                startTime = "Live ${newMin}'",
-                                homeScore = homeS,
-                                awayScore = awayS
-                            )
-                        }
-                    }
-                    state.copy(matches = updated)
-                }
-            }
-        }
-    }
-
     private fun startHourlyMoodWatcher() {
         viewModelScope.launch {
             while (isActive) {
@@ -352,10 +516,19 @@ class LuckyBetViewModel : ViewModel() {
         }
     }
 
+    private fun guardNotBanned(): Boolean {
+        if (_uiState.value.user.banned) {
+            showSmsBanner("Your account is suspended by an administrator.")
+            return false
+        }
+        return true
+    }
+
     // =========================================================================
     // DIRECT PAYBILL M-PESA USSD STK PUSH
     // =========================================================================
     fun triggerStkPush(amount: Double, rawPhone: String) {
+        if (!guardNotBanned()) return
         val parsed = MpesaDarajaClient.formatKenyanPhone(rawPhone.ifBlank { _uiState.value.user.phoneNumber })
         if (!parsed.isValid) return
 
@@ -377,7 +550,6 @@ class LuckyBetViewModel : ViewModel() {
 
         _uiState.update { it.copy(stkPrompt = initialPrompt) }
 
-        // Dispatch live Daraja API request on IO thread if secrets configured
         viewModelScope.launch {
             val darajaRes = MpesaDarajaClient.dispatchStkPush(parsed.localDisplay, amount, accountRef)
             _uiState.update { state ->
@@ -394,7 +566,6 @@ class LuckyBetViewModel : ViewModel() {
             }
         }
 
-        // 45s SIM Toolkit countdown
         stkTimerJob?.cancel()
         stkTimerJob = viewModelScope.launch {
             for (sec in 44 downTo 0) {
@@ -416,7 +587,7 @@ class LuckyBetViewModel : ViewModel() {
 
     fun submitStkPin(pin: String) {
         val cur = _uiState.value.stkPrompt ?: return
-        if (pin.length < 4) return
+        if (pin.length < 4 || !guardNotBanned()) return
 
         stkTimerJob?.cancel()
         _uiState.update { it.copy(stkPrompt = cur.copy(status = StkPromptStatus.PROCESSING)) }
@@ -430,35 +601,41 @@ class LuckyBetViewModel : ViewModel() {
             val user = _uiState.value.user
             var updatedBal = user.balance + cur.amount
             val updatedTotalDep = user.totalDepositedDemo + cur.amount
+            var refEarned = user.referralBonusEarned
 
+            val depBalAfter = updatedBal
+            if (!user.referredBy.isNullOrBlank()) {
+                updatedBal += 20.0
+                refEarned += 20.0
+            }
+
+            val updatedUser = user.copy(
+                phoneNumber = user.phoneNumber.ifBlank { cur.phoneNumber },
+                balance = updatedBal,
+                totalDepositedDemo = updatedTotalDep,
+                referralBonusEarned = refEarned
+            )
+
+            _uiState.update { state ->
+                state.copy(
+                    user = updatedUser,
+                    stkPrompt = cur.copy(status = StkPromptStatus.ACCEPTED, txRef = txRef)
+                )
+            }
+
+            persistUserBalance(updatedUser)
             recordTx(
                 TransactionType.DEPOSIT_DEMO,
                 cur.amount,
                 "M-PESA Paybill ${cur.paybill} Deposit ($txRef)",
-                updatedBal
+                depBalAfter
             )
-
-            // Award 20 KES referral bonus if user linked a referrer
-            var refEarned = user.referralBonusEarned
             if (!user.referredBy.isNullOrBlank()) {
-                updatedBal += 20.0
-                refEarned += 20.0
                 recordTx(
                     TransactionType.REFERRAL_BONUS,
                     20.0,
                     "Referral Deposit Bonus (+20 KES)",
                     updatedBal
-                )
-            }
-
-            _uiState.update { state ->
-                state.copy(
-                    user = user.copy(
-                        balance = updatedBal,
-                        totalDepositedDemo = updatedTotalDep,
-                        referralBonusEarned = refEarned
-                    ),
-                    stkPrompt = cur.copy(status = StkPromptStatus.ACCEPTED, txRef = txRef)
                 )
             }
 
@@ -485,6 +662,7 @@ class LuckyBetViewModel : ViewModel() {
     // MANDATORY 2FA SMS OTP STEP FOR ALL WITHDRAWALS
     // =========================================================================
     fun initiateWithdrawalWith2FA(amount: Double, destinationPhone: String) {
+        if (!guardNotBanned()) return
         val user = _uiState.value.user
         if (amount < 100.0 || amount > user.balance || user.totalDepositedDemo < 100.0) return
 
@@ -506,7 +684,6 @@ class LuckyBetViewModel : ViewModel() {
 
         _uiState.update { it.copy(withdrawalOtpChallenge = challenge) }
 
-        // Dispatch real SMS via Africa's Talking if SMS_API_KEY is configured in Secrets
         viewModelScope.launch {
             val sentLive = MpesaDarajaClient.dispatchWithdrawalSmsOtp(registeredPhone, amount, otpCode)
             _uiState.update { state ->
@@ -582,7 +759,6 @@ class LuckyBetViewModel : ViewModel() {
             return
         }
 
-        // 2FA Verified! Process Withdrawal
         otpTimerJob?.cancel()
         val user = _uiState.value.user
         if (cur.amount > user.balance) {
@@ -592,23 +768,26 @@ class LuckyBetViewModel : ViewModel() {
 
         val ref = "WD" + (100000..999999).random()
         val newBal = max(0.0, user.balance - cur.amount)
+        val updatedUser = user.copy(
+            balance = newBal,
+            totalWithdrawnDemo = user.totalWithdrawnDemo + cur.amount
+        )
+
+        _uiState.update {
+            it.copy(
+                user = updatedUser,
+                withdrawalOtpChallenge = null,
+                isCashierOpen = false
+            )
+        }
+
+        persistUserBalance(updatedUser)
         recordTx(
             TransactionType.WITHDRAW_DEMO,
             -cur.amount,
             "M-PESA Payout to ${cur.destinationPhone} (2FA Verified • #$ref)",
             newBal
         )
-
-        _uiState.update {
-            it.copy(
-                user = user.copy(
-                    balance = newBal,
-                    totalWithdrawnDemo = user.totalWithdrawnDemo + cur.amount
-                ),
-                withdrawalOtpChallenge = null,
-                isCashierOpen = false
-            )
-        }
 
         showSmsBanner(
             "#$ref Confirmed. KES %.2f withdrawn (2FA Verified) to M-PESA %s. Remaining Balance: KES %.2f".format(
@@ -627,6 +806,10 @@ class LuckyBetViewModel : ViewModel() {
     fun dismissSmsBanner() {
         smsBannerJob?.cancel()
         _uiState.update { it.copy(latestSmsBanner = null) }
+    }
+
+    fun dismissDatabaseError() {
+        _uiState.update { it.copy(databaseError = null) }
     }
 
     private fun showSmsBanner(msg: String) {
@@ -656,13 +839,14 @@ class LuckyBetViewModel : ViewModel() {
     }
 
     fun placeBet1(amount: Double, autoCashout: Boolean, autoMult: Double) {
+        if (!guardNotBanned()) return
         val user = _uiState.value.user
         if (amount > user.balance) return
         val newBal = user.balance - amount
-        recordTx(TransactionType.AVIATOR_BET, -amount, "Aviator Bet #1 (%.0f KES)".format(amount), newBal)
+        val updatedUser = user.copy(balance = newBal)
         _uiState.update {
             it.copy(
-                user = user.copy(balance = newBal),
+                user = updatedUser,
                 bet1 = it.bet1.copy(
                     amount = amount,
                     autoCashoutEnabled = autoCashout,
@@ -674,19 +858,23 @@ class LuckyBetViewModel : ViewModel() {
                 )
             )
         }
+        persistUserBalance(updatedUser)
+        recordTx(TransactionType.AVIATOR_BET, -amount, "Aviator Bet #1 (%.0f KES)".format(amount), newBal)
     }
 
     fun cancelBet1() {
         val b = _uiState.value.bet1
         val user = _uiState.value.user
         val newBal = user.balance + b.amount
-        recordTx(TransactionType.BONUS, b.amount, "Aviator Bet #1 Refund", newBal)
+        val updatedUser = user.copy(balance = newBal)
         _uiState.update {
             it.copy(
-                user = user.copy(balance = newBal),
+                user = updatedUser,
                 bet1 = it.bet1.copy(isPlaced = false)
             )
         }
+        persistUserBalance(updatedUser)
+        recordTx(TransactionType.BONUS, b.amount, "Aviator Bet #1 Refund", newBal)
     }
 
     fun cashoutBet1() {
@@ -695,23 +883,26 @@ class LuckyBetViewModel : ViewModel() {
         val win = b.amount * mult
         val user = _uiState.value.user
         val newBal = user.balance + win
-        recordTx(TransactionType.AVIATOR_WIN, win, "Aviator Win @ %.2fx".format(mult), newBal)
+        val updatedUser = user.copy(balance = newBal)
         _uiState.update {
             it.copy(
-                user = user.copy(balance = newBal),
+                user = updatedUser,
                 bet1 = b.copy(hasCashedOut = true, cashoutMultiplier = mult, winAmount = win)
             )
         }
+        persistUserBalance(updatedUser)
+        recordTx(TransactionType.AVIATOR_WIN, win, "Aviator Win @ %.2fx".format(mult), newBal)
     }
 
     fun placeBet2(amount: Double, autoCashout: Boolean, autoMult: Double) {
+        if (!guardNotBanned()) return
         val user = _uiState.value.user
         if (amount > user.balance) return
         val newBal = user.balance - amount
-        recordTx(TransactionType.AVIATOR_BET, -amount, "Aviator Bet #2 (%.0f KES)".format(amount), newBal)
+        val updatedUser = user.copy(balance = newBal)
         _uiState.update {
             it.copy(
-                user = user.copy(balance = newBal),
+                user = updatedUser,
                 bet2 = it.bet2.copy(
                     amount = amount,
                     autoCashoutEnabled = autoCashout,
@@ -723,19 +914,23 @@ class LuckyBetViewModel : ViewModel() {
                 )
             )
         }
+        persistUserBalance(updatedUser)
+        recordTx(TransactionType.AVIATOR_BET, -amount, "Aviator Bet #2 (%.0f KES)".format(amount), newBal)
     }
 
     fun cancelBet2() {
         val b = _uiState.value.bet2
         val user = _uiState.value.user
         val newBal = user.balance + b.amount
-        recordTx(TransactionType.BONUS, b.amount, "Aviator Bet #2 Refund", newBal)
+        val updatedUser = user.copy(balance = newBal)
         _uiState.update {
             it.copy(
-                user = user.copy(balance = newBal),
+                user = updatedUser,
                 bet2 = it.bet2.copy(isPlaced = false)
             )
         }
+        persistUserBalance(updatedUser)
+        recordTx(TransactionType.BONUS, b.amount, "Aviator Bet #2 Refund", newBal)
     }
 
     fun cashoutBet2() {
@@ -744,13 +939,15 @@ class LuckyBetViewModel : ViewModel() {
         val win = b.amount * mult
         val user = _uiState.value.user
         val newBal = user.balance + win
-        recordTx(TransactionType.AVIATOR_WIN, win, "Aviator Win @ %.2fx".format(mult), newBal)
+        val updatedUser = user.copy(balance = newBal)
         _uiState.update {
             it.copy(
-                user = user.copy(balance = newBal),
+                user = updatedUser,
                 bet2 = b.copy(hasCashedOut = true, cashoutMultiplier = mult, winAmount = win)
             )
         }
+        persistUserBalance(updatedUser)
+        recordTx(TransactionType.AVIATOR_WIN, win, "Aviator Win @ %.2fx".format(mult), newBal)
     }
 
     // SPORTS SLIP
@@ -777,10 +974,12 @@ class LuckyBetViewModel : ViewModel() {
     }
 
     fun placeSportsBet(stake: Double, totalOdds: Double, bonusPct: Int, potentialWin: Double) {
+        if (!guardNotBanned()) return
         val user = _uiState.value.user
         if (stake > user.balance || _uiState.value.activeSlip.isEmpty()) return
         val newBal = user.balance - stake
-        recordTx(TransactionType.SPORTS_BET, -stake, "Sports Bet (${_uiState.value.activeSlip.size} Legs)", newBal)
+        val updatedUser = user.copy(balance = newBal)
+        val legCount = _uiState.value.activeSlip.size
 
         val bet = PlacedSportsBet(
             id = "sp-${System.currentTimeMillis()}",
@@ -795,119 +994,240 @@ class LuckyBetViewModel : ViewModel() {
 
         _uiState.update {
             it.copy(
-                user = user.copy(balance = newBal),
+                user = updatedUser,
                 activeSlip = emptyList(),
                 placedSportsBets = listOf(bet) + it.placedSportsBets
             )
         }
+        persistUserBalance(updatedUser)
+        recordTx(TransactionType.SPORTS_BET, -stake, "Sports Bet ($legCount Legs)", newBal)
     }
 
-    // MANUAL DEPOSIT & ADMIN
+    // =========================================================================
+    // MANUAL PAYBILL DEPOSIT & CLOUD ADMIN AUTHORITIES
+    // =========================================================================
     fun requestDeposit(amount: Double, code: String) {
+        if (!guardNotBanned()) return
         val user = _uiState.value.user
-        val dep = PendingDeposit(
-            id = "dep-${System.currentTimeMillis()}",
-            phoneNumber = user.phoneNumber,
-            username = user.username,
-            amount = amount,
-            code = code,
-            timestamp = System.currentTimeMillis()
-        )
-        recordTx(TransactionType.PENDING_DEPOSIT, amount, "Manual Paybill ($code - Pending)", user.balance)
-        _uiState.update { it.copy(pendingDeposits = listOf(dep) + it.pendingDeposits) }
+        viewModelScope.launch {
+            val res = repository.submitPendingDeposit(
+                username = user.username,
+                phoneNumber = user.phoneNumber.ifBlank { "0700000000" },
+                amount = amount,
+                code = code
+            )
+            res.onSuccess {
+                recordTx(TransactionType.PENDING_DEPOSIT, amount, "Manual Paybill ($code - Pending)", user.balance)
+                showSmsBanner("Deposit request $code (KES %.0f) submitted for admin approval.".format(amount))
+            }.onFailure { err ->
+                showSmsBanner("Failed to submit deposit: ${err.localizedMessage ?: "Try again."}")
+            }
+        }
     }
 
-    fun approveDeposit(id: String) {
-        val dep = _uiState.value.pendingDeposits.find { it.id == id } ?: return
-        val user = _uiState.value.user
-        _uiState.update { state ->
-            val updatedDeps = state.pendingDeposits.filterNot { it.id == id }
-            var newBal = if (dep.phoneNumber == user.phoneNumber) user.balance + dep.amount else user.balance
-            var refEarned = user.referralBonusEarned
-            if (dep.phoneNumber == user.phoneNumber) {
-                recordTx(TransactionType.DEPOSIT_DEMO, dep.amount, "Paybill Deposit Confirmed (${dep.code})", newBal)
-                if (!user.referredBy.isNullOrBlank()) {
-                    newBal += 20.0
-                    refEarned += 20.0
-                    recordTx(TransactionType.REFERRAL_BONUS, 20.0, "Referral Bonus (+20 KES)", newBal)
-                }
-            }
-            val updatedUsers = state.registeredUsers.map { u ->
-                if (u.phoneNumber == dep.phoneNumber) u.copy(balance = u.balance + dep.amount) else u
-            }
-            state.copy(
-                pendingDeposits = updatedDeps,
-                user = if (dep.phoneNumber == user.phoneNumber) {
-                    user.copy(
-                        balance = newBal,
-                        totalDepositedDemo = user.totalDepositedDemo + dep.amount,
-                        referralBonusEarned = refEarned
+    fun approveDeposit(deposit: PendingDeposit) {
+        if (!isAdmin) return
+        val target = _uiState.value.registeredUsers.find { it.uid == deposit.userId }
+        viewModelScope.launch {
+            _uiState.update { it.copy(adminStatusMessage = "Approving ${deposit.code}...") }
+            val res = repository.adminApproveDeposit(deposit, target)
+            _uiState.update {
+                it.copy(
+                    adminStatusMessage = res.fold(
+                        onSuccess = { "Approved KES %.0f for ${deposit.username} (${deposit.code}).".format(deposit.amount) },
+                        onFailure = { err -> "Approve failed: ${err.localizedMessage}" }
                     )
-                } else user,
-                registeredUsers = updatedUsers
-            )
+                )
+            }
         }
     }
 
     fun rejectDeposit(id: String) {
-        _uiState.update { it.copy(pendingDeposits = it.pendingDeposits.filterNot { d -> d.id == id }) }
+        if (!isAdmin) return
+        viewModelScope.launch {
+            val res = repository.adminRejectDeposit(id)
+            _uiState.update {
+                it.copy(
+                    adminStatusMessage = res.fold(
+                        onSuccess = { "Deposit request rejected." },
+                        onFailure = { err -> "Reject failed: ${err.localizedMessage}" }
+                    )
+                )
+            }
+        }
     }
 
-    fun adminAddFunds(phone: String, amount: Double) {
-        val user = _uiState.value.user
-        val newBal = if (phone == user.phoneNumber) user.balance + amount else user.balance
-        if (phone == user.phoneNumber) {
-            recordTx(TransactionType.BONUS, amount, "Admin Credit (+%.0f KES)".format(amount), newBal)
-        }
-        _uiState.update { state ->
-            val updatedUsers = state.registeredUsers.map { u ->
-                if (u.phoneNumber == phone) u.copy(balance = u.balance + amount) else u
-            }
-            state.copy(
-                user = if (phone == user.phoneNumber) user.copy(balance = newBal) else user,
-                registeredUsers = updatedUsers
+    fun adminAddFunds(targetUser: UserAccount, amount: Double) {
+        if (!isAdmin || targetUser.uid.isBlank()) return
+        val nextBal = max(0.0, targetUser.balance + amount)
+        val label = if (amount >= 0) "Admin Credit (+%.0f KES)".format(amount) else "Admin Deduction (%.0f KES)".format(amount)
+        viewModelScope.launch {
+            val res = repository.adminAdjustUserBalance(
+                targetUid = targetUser.uid,
+                newBalance = nextBal,
+                deltaAmount = amount,
+                description = label
             )
+            _uiState.update {
+                it.copy(
+                    adminStatusMessage = res.fold(
+                        onSuccess = { "${targetUser.username}: $label -> KES %.2f".format(nextBal) },
+                        onFailure = { err -> "Balance update failed: ${err.localizedMessage}" }
+                    )
+                )
+            }
+        }
+    }
+
+    fun adminToggleBanUser(targetUser: UserAccount, banned: Boolean) {
+        if (!isAdmin || targetUser.uid.isBlank()) return
+        viewModelScope.launch {
+            val res = repository.adminSetUserBanned(targetUser.uid, banned)
+            _uiState.update {
+                it.copy(
+                    adminStatusMessage = res.fold(
+                        onSuccess = {
+                            if (banned) "${targetUser.username} has been banned."
+                            else "${targetUser.username} has been unbanned."
+                        },
+                        onFailure = { err -> "Ban toggle failed: ${err.localizedMessage}" }
+                    )
+                )
+            }
+        }
+    }
+
+    fun adminToggleRoleUser(targetUser: UserAccount, role: String) {
+        if (!isAdmin || targetUser.uid.isBlank()) return
+        viewModelScope.launch {
+            val res = repository.adminSetUserRole(targetUser.uid, role)
+            _uiState.update {
+                it.copy(
+                    adminStatusMessage = res.fold(
+                        onSuccess = { "${targetUser.username} role set to $role." },
+                        onFailure = { err -> "Role update failed: ${err.localizedMessage}" }
+                    )
+                )
+            }
+        }
+    }
+
+    fun adminDeleteUser(targetUser: UserAccount) {
+        if (!isAdmin || targetUser.uid.isBlank()) return
+        viewModelScope.launch {
+            val res = repository.adminDeleteUser(targetUser.uid)
+            _uiState.update {
+                it.copy(
+                    adminStatusMessage = res.fold(
+                        onSuccess = { "Deleted user ${targetUser.username}." },
+                        onFailure = { err -> "Delete failed: ${err.localizedMessage}" }
+                    )
+                )
+            }
         }
     }
 
     fun applyReferralCode(code: String) {
-        _uiState.update { state ->
-            state.copy(user = state.user.copy(referredBy = code))
-        }
+        val updatedUser = _uiState.value.user.copy(referredBy = code)
+        _uiState.update { it.copy(user = updatedUser) }
+        persistUserBalance(updatedUser)
     }
 
     fun updateRtp(rate: Double) {
         _uiState.update { it.copy(rtpRate = rate) }
+        if (isAdmin) {
+            val st = _uiState.value
+            viewModelScope.launch {
+                val res = repository.adminUpdateGameConfig(
+                    rtpRate = rate,
+                    hourlyMood = st.hourlyMood,
+                    autoMood = st.isAutoMood
+                )
+                if (res.isFailure) {
+                    _uiState.update {
+                        it.copy(adminStatusMessage = "Failed to sync RTP: ${res.exceptionOrNull()?.localizedMessage}")
+                    }
+                }
+            }
+        }
     }
 
     fun triggerSpecialFlight(mult: Double) {
         forcedMultiplier = mult
+        if (isAdmin) {
+            val st = _uiState.value
+            viewModelScope.launch {
+                val res = repository.adminUpdateGameConfig(
+                    rtpRate = st.rtpRate,
+                    hourlyMood = st.hourlyMood,
+                    autoMood = st.isAutoMood,
+                    forcedMultiplier = mult
+                )
+                _uiState.update {
+                    it.copy(
+                        adminStatusMessage = res.fold(
+                            onSuccess = { "Scheduled ${mult.toInt()}x next flight globally." },
+                            onFailure = { err -> "Failed to schedule flight: ${err.localizedMessage}" }
+                        )
+                    )
+                }
+            }
+        }
     }
 
     fun resetBalances() {
-        val user = _uiState.value.user.copy(balance = 100.0)
-        _uiState.update {
-            it.copy(
-                user = user,
-                transactions = emptyList()
-            )
+        if (!isAdmin) return
+        val users = _uiState.value.registeredUsers
+        viewModelScope.launch {
+            val res = repository.adminResetAllUserBalances(users, 100.0)
+            _uiState.update {
+                it.copy(
+                    adminStatusMessage = res.fold(
+                        onSuccess = { "Reset ${users.size} user wallets to 100 KES." },
+                        onFailure = { err -> "Reset failed: ${err.localizedMessage}" }
+                    )
+                )
+            }
         }
     }
 
     fun updateUser(user: UserAccount) {
-        _uiState.update { it.copy(user = user) }
+        val merged = user.copy(
+            uid = _uiState.value.user.uid,
+            email = _uiState.value.user.email,
+            banned = _uiState.value.user.banned,
+            role = _uiState.value.user.role
+        )
+        _uiState.update { it.copy(user = merged) }
+        persistUserBalance(merged)
     }
 
     fun setHourlyMood(mood: AviatorHourlyMood) {
         _uiState.update { it.copy(isAutoMood = false, hourlyMood = mood) }
+        if (isAdmin) {
+            val st = _uiState.value
+            viewModelScope.launch {
+                repository.adminUpdateGameConfig(
+                    rtpRate = st.rtpRate,
+                    hourlyMood = mood,
+                    autoMood = false
+                )
+            }
+        }
     }
 
     fun setAutoMood(auto: Boolean) {
-        _uiState.update {
-            it.copy(
-                isAutoMood = auto,
-                hourlyMood = if (auto) ProvablyFair.getCurrentHourMood() else it.hourlyMood
-            )
+        val mood = if (auto) ProvablyFair.getCurrentHourMood() else _uiState.value.hourlyMood
+        _uiState.update { it.copy(isAutoMood = auto, hourlyMood = mood) }
+        if (isAdmin) {
+            val st = _uiState.value
+            viewModelScope.launch {
+                repository.adminUpdateGameConfig(
+                    rtpRate = st.rtpRate,
+                    hourlyMood = mood,
+                    autoMood = auto
+                )
+            }
         }
     }
 
@@ -920,7 +1240,7 @@ class LuckyBetViewModel : ViewModel() {
     }
 
     fun setAdminOpen(open: Boolean) {
-        _uiState.update { it.copy(isAdminOpen = open) }
+        _uiState.update { it.copy(isAdminOpen = open, adminStatusMessage = null) }
     }
 
     fun setRulesOpen(open: Boolean) {
@@ -929,6 +1249,17 @@ class LuckyBetViewModel : ViewModel() {
 
     fun setAccountOpen(open: Boolean) {
         _uiState.update { it.copy(isAccountOpen = open) }
+    }
+
+    private fun persistUserBalance(user: UserAccount) {
+        viewModelScope.launch {
+            val res = repository.updateOwnProfileAndBalance(user)
+            if (res.isFailure) {
+                _uiState.update {
+                    it.copy(databaseError = res.exceptionOrNull()?.localizedMessage ?: "Failed to sync wallet")
+                }
+            }
+        }
     }
 
     private fun recordTx(type: TransactionType, amount: Double, desc: String, newBal: Double) {
@@ -941,5 +1272,14 @@ class LuckyBetViewModel : ViewModel() {
             timestamp = System.currentTimeMillis()
         )
         _uiState.update { it.copy(transactions = listOf(tx) + it.transactions.take(49)) }
+        viewModelScope.launch {
+            repository.recordTransaction(
+                targetUid = currentUserId,
+                type = type,
+                amount = amount,
+                balanceAfter = newBal,
+                description = desc
+            )
+        }
     }
 }

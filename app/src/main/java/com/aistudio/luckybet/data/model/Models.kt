@@ -129,6 +129,7 @@ enum class DepositStatus {
 
 data class PendingDeposit(
     val id: String,
+    val userId: String = "",
     val phoneNumber: String,
     val username: String,
     val amount: Double,
@@ -183,5 +184,9 @@ data class UserAccount(
     val referralCode: String = "LUCKY-${phoneNumber.filter { it.isDigit() }.takeLast(4).ifEmpty { "2540" }}",
     val referredBy: String? = null,
     val referralCount: Int = 0,
-    val referralBonusEarned: Double = 0.0
+    val referralBonusEarned: Double = 0.0,
+    val uid: String = "",
+    val email: String = "",
+    val banned: Boolean = false,
+    val role: String = "USER"
 )

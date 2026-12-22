@@ -1,5 +1,6 @@
 package com.aistudio.luckybet
 
+import android.app.Application
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -28,6 +29,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.AdminPanelSettings
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.CardGiftcard
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FlightTakeoff
@@ -39,20 +43,22 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -60,7 +66,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.aistudio.luckybet.data.firebase.LuckyBetRepository
 import com.aistudio.luckybet.ui.components.admin.AdminPanelDialog
+import com.aistudio.luckybet.ui.components.auth.AuthScreen
+import com.aistudio.luckybet.ui.components.auth.signOutFromApp
 import com.aistudio.luckybet.ui.components.aviator.AviatorCanvasView
 import com.aistudio.luckybet.ui.components.aviator.BetPanelComponent
 import com.aistudio.luckybet.ui.components.aviator.FlightHistoryBar
@@ -80,6 +91,22 @@ import com.aistudio.luckybet.ui.theme.PrimaryRed
 import com.aistudio.luckybet.ui.theme.SuccessGreen
 import com.aistudio.luckybet.ui.theme.SuccessGreenDark
 import com.aistudio.luckybet.ui.viewmodel.LuckyBetViewModel
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+
+private fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
+    val listener = FirebaseAuth.AuthStateListener { auth ->
+        trySend(auth.currentUser)
+    }
+    addAuthStateListener(listener)
+    awaitClose { removeAuthStateListener(listener) }
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -87,17 +114,52 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             LuckyBetTheme {
-                LuckyBetApp()
+                LuckyBetRoot()
             }
         }
     }
 }
 
 @Composable
-fun LuckyBetApp(
-    vm: LuckyBetViewModel = viewModel()
-) {
+fun LuckyBetRoot() {
+    val context = LocalContext.current
+    val app = context.applicationContext as Application
+    val authFlow = remember { Firebase.auth.authStateFlow() }
+    val currentUser by authFlow.collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
+
+    val user = currentUser
+    if (user == null) {
+        AuthScreen(onAuthSuccess = {})
+        return
+    }
+
+    val db = remember(app) {
+        FirebaseFirestore.getInstance(app.getString(R.string.firestore_database_id))
+    }
+
+    key(user.uid) {
+        val vm: LuckyBetViewModel = viewModel(
+            key = user.uid,
+            factory = viewModelFactory {
+                initializer {
+                    LuckyBetViewModel(
+                        repository = LuckyBetRepository(db),
+                        currentUserId = user.uid,
+                        currentUserEmail = user.email.orEmpty(),
+                        currentUserDisplayName = user.displayName
+                    )
+                }
+            }
+        )
+        LuckyBetApp(vm = vm)
+    }
+}
+
+@Composable
+fun LuckyBetApp(vm: LuckyBetViewModel) {
     val state by vm.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var adminTapCount by remember { mutableIntStateOf(0) }
 
     if (state.activeTab != "aviator") {
@@ -213,7 +275,7 @@ fun LuckyBetApp(
                 }
 
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Button(
@@ -246,6 +308,21 @@ fun LuckyBetApp(
                             fontWeight = FontWeight.Black,
                             color = Color.Black
                         )
+                    }
+
+                    if (state.isVerifiedAdmin) {
+                        IconButton(
+                            onClick = { vm.setAdminOpen(true) },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("open_admin_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.AdminPanelSettings,
+                                contentDescription = "Open Admin Panel",
+                                tint = AccentAmber
+                            )
+                        }
                     }
 
                     IconButton(
@@ -285,6 +362,83 @@ fun LuckyBetApp(
                             contentDescription = "How to play",
                             tint = Color(0xFF94A3B8)
                         )
+                    }
+
+                    IconButton(
+                        onClick = { signOutFromApp(context, scope) },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("sign_out_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Logout,
+                            contentDescription = "Sign out",
+                            tint = PrimaryRed
+                        )
+                    }
+                }
+            }
+
+            // Suspended Account Warning Banner
+            AnimatedVisibility(visible = state.user.banned) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF450A0A))
+                        .border(1.dp, PrimaryRed, RoundedCornerShape(10.dp))
+                        .padding(10.dp)
+                        .testTag("banned_account_banner"),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Block,
+                        contentDescription = "Suspended account",
+                        tint = PrimaryRed,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Your account has been suspended by an administrator. Betting and cashier actions are disabled.",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFFFECACA)
+                    )
+                }
+            }
+
+            // Database Sync Error Banner
+            AnimatedVisibility(visible = state.databaseError != null) {
+                state.databaseError?.let { err ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF3B1D0A))
+                            .border(1.dp, AccentAmber, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .testTag("database_error_banner"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = err,
+                            fontSize = 11.sp,
+                            color = Color(0xFFFDE68A),
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = { vm.dismissDatabaseError() },
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Dismiss database error",
+                                tint = AccentAmber,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -482,6 +636,10 @@ fun LuckyBetApp(
                                     matches = state.matches,
                                     activeSlip = state.activeSlip,
                                     onToggleSelection = vm::toggleSlipSelection,
+                                    lastUpdatedMillis = state.matchesLastUpdatedMillis,
+                                    isRefreshing = state.isRefreshingMatches,
+                                    isLiveFeedConnected = state.isLiveFeedConnected,
+                                    onRefreshMatches = vm::refreshLiveMatches,
                                     modifier = Modifier.weight(1.4f)
                                 )
                                 BetSlipView(
@@ -498,7 +656,11 @@ fun LuckyBetApp(
                             SportsBettingView(
                                 matches = state.matches,
                                 activeSlip = state.activeSlip,
-                                onToggleSelection = vm::toggleSlipSelection
+                                onToggleSelection = vm::toggleSlipSelection,
+                                lastUpdatedMillis = state.matchesLastUpdatedMillis,
+                                isRefreshing = state.isRefreshingMatches,
+                                isLiveFeedConnected = state.isLiveFeedConnected,
+                                onRefreshMatches = vm::refreshLiveMatches
                             )
                             BetSlipView(
                                 selections = state.activeSlip,
@@ -565,12 +727,18 @@ fun LuckyBetApp(
 
     AdminPanelDialog(
         isOpen = state.isAdminOpen,
+        isVerifiedAdmin = state.isVerifiedAdmin,
+        currentUserEmail = state.currentUserEmail,
+        adminStatusMessage = state.adminStatusMessage,
         onClose = { vm.setAdminOpen(false) },
         registeredUsers = state.registeredUsers,
         pendingDeposits = state.pendingDeposits,
         onApproveDeposit = vm::approveDeposit,
         onRejectDeposit = vm::rejectDeposit,
         onAdminAddFundsToUser = vm::adminAddFunds,
+        onAdminToggleBanUser = vm::adminToggleBanUser,
+        onAdminToggleRoleUser = vm::adminToggleRoleUser,
+        onAdminDeleteUser = vm::adminDeleteUser,
         rtpRate = state.rtpRate,
         onUpdateRtp = vm::updateRtp,
         onTriggerSpecialFlight = vm::triggerSpecialFlight,

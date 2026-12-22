@@ -18,10 +18,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material.icons.filled.SportsSoccer
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -42,12 +45,19 @@ import com.aistudio.luckybet.data.model.SlipSelection
 import com.aistudio.luckybet.ui.theme.AccentAmber
 import com.aistudio.luckybet.ui.theme.PrimaryRed
 import com.aistudio.luckybet.ui.theme.SuccessGreen
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun SportsBettingView(
     matches: List<FootballMatch>,
     activeSlip: List<SlipSelection>,
     onToggleSelection: (SlipSelection) -> Unit,
+    lastUpdatedMillis: Long = 0L,
+    isRefreshing: Boolean = false,
+    isLiveFeedConnected: Boolean = false,
+    onRefreshMatches: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var activeCategory by remember { mutableStateOf("ALL") }
@@ -56,9 +66,14 @@ fun SportsBettingView(
         Pair("ALL", "All Fixtures"),
         Pair("LIVE", "Live In-Play"),
         Pair("Premier League", "Premier League"),
-        Pair("Kenya Premier League", "Kenya Premier League"),
+        Pair("La Liga", "La Liga"),
+        Pair("Serie A", "Serie A"),
+        Pair("Bundesliga", "Bundesliga"),
+        Pair("Ligue 1", "Ligue 1"),
         Pair("Champions League", "Champions League"),
-        Pair("La Liga", "La Liga")
+        Pair("Europa League", "Europa League"),
+        Pair("CAF Champions League", "CAF CL"),
+        Pair("FA Cup", "FA Cup")
     )
 
     val liveCount = matches.count { it.status == MatchStatus.LIVE }
@@ -71,7 +86,85 @@ fun SportsBettingView(
         }
     }
 
+    val updatedText = remember(lastUpdatedMillis) {
+        if (lastUpdatedMillis <= 0L) "Connecting to live scoreboard..."
+        else {
+            val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+            "Updated ${fmt.format(Date(lastUpdatedMillis))} • Auto-sync 20s"
+        }
+    }
+
     Column(modifier = modifier.fillMaxWidth()) {
+        // Real-time feed status strip
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0xFF0F1522))
+                .border(
+                    1.dp,
+                    if (isLiveFeedConnected) SuccessGreen.copy(alpha = 0.45f) else Color(0xFF1E293B),
+                    RoundedCornerShape(12.dp)
+                )
+                .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(if (isLiveFeedConnected) SuccessGreen else AccentAmber)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Column {
+                    Text(
+                        text = if (isLiveFeedConnected) {
+                            "REAL-TIME SCORES • $liveCount LIVE • ${matches.size} TOTAL"
+                        } else {
+                            "SYNCING LIVE FOOTBALL FEED..."
+                        },
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Black,
+                        color = if (isLiveFeedConnected) SuccessGreen else AccentAmber
+                    )
+                    Text(
+                        text = updatedText,
+                        fontSize = 10.sp,
+                        color = Color(0xFF94A3B8)
+                    )
+                }
+            }
+
+            IconButton(
+                onClick = onRefreshMatches,
+                enabled = !isRefreshing,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("refresh_live_matches_button")
+            ) {
+                if (isRefreshing) {
+                    CircularProgressIndicator(
+                        color = AccentAmber,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(18.dp)
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = "Refresh live football scores",
+                        tint = AccentAmber
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
         // League selector pill strip
         LazyRow(
             modifier = Modifier.fillMaxWidth(),
@@ -81,11 +174,13 @@ fun SportsBettingView(
                 val isActive = activeCategory == id
                 Box(
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .clip(RoundedCornerShape(10.dp))
                         .background(if (isActive) AccentAmber else Color(0xFF0F1522))
                         .border(1.dp, if (isActive) AccentAmber else Color(0xFF1E293B), RoundedCornerShape(10.dp))
                         .clickable { activeCategory = id }
-                        .padding(horizontal = 12.dp, vertical = 7.dp)
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    contentAlignment = Alignment.Center
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
@@ -133,7 +228,8 @@ fun SportsBettingView(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "No fixtures available for this filter right now.",
+                        text = if (isRefreshing) "Loading real matches from live scoreboard..."
+                        else "No live or upcoming fixtures for this filter right now. Tap refresh to check again.",
                         fontSize = 12.sp,
                         color = Color(0xFF94A3B8)
                     )
@@ -166,7 +262,11 @@ private fun MatchCard(
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .background(Color(0xFF0F1522))
-            .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(14.dp))
+            .border(
+                1.dp,
+                if (isLive) PrimaryRed.copy(alpha = 0.45f) else Color(0xFF1E293B),
+                RoundedCornerShape(14.dp)
+            )
             .padding(12.dp)
             .testTag("match_card_${match.id}")
     ) {
@@ -407,6 +507,7 @@ private fun MarketButton(
 ) {
     Box(
         modifier = modifier
+            .minimumInteractiveComponentSize()
             .clip(RoundedCornerShape(8.dp))
             .background(if (isSelected) AccentAmber else Color(0xFF070A0F))
             .border(1.dp, if (isSelected) AccentAmber else Color(0xFF1E293B), RoundedCornerShape(8.dp))
@@ -441,11 +542,12 @@ private fun SmallMarketButton(
 ) {
     Box(
         modifier = modifier
+            .minimumInteractiveComponentSize()
             .clip(RoundedCornerShape(6.dp))
             .background(if (isSelected) SuccessGreen else Color(0xFF070A0F).copy(alpha = 0.7f))
             .border(1.dp, if (isSelected) SuccessGreen else Color(0xFF1E293B), RoundedCornerShape(6.dp))
             .clickable { onClick() }
-            .padding(vertical = 4.dp, horizontal = 2.dp),
+            .padding(vertical = 6.dp, horizontal = 2.dp),
         contentAlignment = Alignment.Center
     ) {
         Row(

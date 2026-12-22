@@ -1,0 +1,234 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Registered Lucky Bet player profile and wallet state scoped by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "email": {
+          "type": "string",
+          "description": "Google account email address (PII restricted to owner and admin)."
+        },
+        "username": {
+          "type": "string",
+          "description": "Display username shown in the game and admin panel."
+        },
+        "phoneNumber": {
+          "type": "string",
+          "description": "Kenyan M-PESA phone number (PII restricted to owner and admin)."
+        },
+        "balance": {
+          "type": "number",
+          "description": "Current wallet balance in KES."
+        },
+        "totalDepositedDemo": {
+          "type": "number",
+          "description": "Cumulative verified deposit total in KES."
+        },
+        "totalWithdrawnDemo": {
+          "type": "number",
+          "description": "Cumulative withdrawn total in KES."
+        },
+        "referralCode": {
+          "type": "string",
+          "description": "Unique referral code for the player."
+        },
+        "referredBy": {
+          "type": "string",
+          "description": "Optional referral code used when referred by another player."
+        },
+        "referralCount": {
+          "type": "integer",
+          "description": "Number of friends referred."
+        },
+        "referralBonusEarned": {
+          "type": "number",
+          "description": "Cumulative referral bonuses earned in KES."
+        },
+        "banned": {
+          "type": "boolean",
+          "description": "Admin-controlled suspension flag preventing account actions."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["USER", "ADMIN"],
+          "description": "Account role (always USER on self-creation; modifiable only by admins)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Account creation timestamp written with FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last profile or balance update timestamp written with FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "email",
+        "username",
+        "phoneNumber",
+        "balance",
+        "totalDepositedDemo",
+        "totalWithdrawnDemo",
+        "referralCode",
+        "referralCount",
+        "referralBonusEarned",
+        "banned",
+        "role",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WalletTransaction": {
+      "title": "WalletTransaction",
+      "description": "Immutable wallet transaction ledger entry stored under each user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "type": {
+          "type": "string",
+          "description": "Transaction category name."
+        },
+        "amount": {
+          "type": "number",
+          "description": "Signed KES amount change."
+        },
+        "balanceAfter": {
+          "type": "number",
+          "description": "Wallet balance after applying this transaction."
+        },
+        "description": {
+          "type": "string",
+          "description": "Human-readable transaction summary."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written with FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "type", "amount", "balanceAfter", "description", "createdAt"]
+    },
+    "PendingDeposit": {
+      "title": "PendingDeposit",
+      "description": "Manual Paybill deposit submission awaiting admin approval or rejection.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Submitting player's Firebase Auth UID."
+        },
+        "username": {
+          "type": "string",
+          "description": "Submitting player's username."
+        },
+        "phoneNumber": {
+          "type": "string",
+          "description": "Submitting player's M-PESA phone number."
+        },
+        "amount": {
+          "type": "number",
+          "description": "Claimed deposit amount in KES."
+        },
+        "code": {
+          "type": "string",
+          "description": "M-PESA confirmation code."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "APPROVED", "REJECTED"],
+          "description": "Verification status managed by admins."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Submission timestamp written with FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last status change timestamp written with FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "username", "phoneNumber", "amount", "code", "status", "createdAt", "updatedAt"]
+    },
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Global Aviator game control parameters managed exclusively by admins.",
+      "type": "object",
+      "properties": {
+        "rtpRate": {
+          "type": "number",
+          "description": "Return-to-player rate between 0.85 and 0.99."
+        },
+        "hourlyMood": {
+          "type": "string",
+          "enum": ["GENEROUS", "FAIR", "GREEDY"],
+          "description": "Current Aviator mood profile."
+        },
+        "autoMood": {
+          "type": "boolean",
+          "description": "Whether the mood rotates automatically each hour."
+        },
+        "forcedMultiplier": {
+          "type": "number",
+          "description": "Optional next-round multiplier triggered by an admin."
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "Admin email or UID that applied the update."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update timestamp written with FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["rtpRate", "hourlyMood", "autoMood", "updatedBy", "updatedAt"]
+    },
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Server-managed administrator role marker keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "description": "Administrator email address."
+        }
+      },
+      "required": ["email"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "User profiles and balances; owner reads/updates own doc (excluding role/banned), admins can list and manage all users."
+    },
+    "/users/{userId}/transactions/{txId}": {
+      "schema": { "$ref": "#/entities/WalletTransaction" },
+      "description": "Per-user immutable wallet transaction ledger; readable by owner and admins."
+    },
+    "/pending_deposits/{depositId}": {
+      "schema": { "$ref": "#/entities/PendingDeposit" },
+      "description": "Manual Paybill deposits submitted by users and approved or rejected by admins."
+    },
+    "/app_config/{configId}": {
+      "schema": { "$ref": "#/entities/AppConfig" },
+      "description": "Global game configuration doc ('game') readable by signed-in users and writable only by admins."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Read-only admin marker collection used by security rules; client writes denied."
+    }
+  }
+}

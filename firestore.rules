@@ -1,0 +1,192 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Default deny catch-all safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isSignedIn() { return request.auth != null; }
+    function isOwner(userId) { return isSignedIn() && request.auth.uid == userId; }
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        (request.auth.token.email == 'arnoldkipruto193@gmail.com' && request.auth.token.email_verified == true) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidUser(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.email is string && data.email.size() <= 160 &&
+             data.username is string && data.username.size() >= 1 && data.username.size() <= 60 &&
+             data.phoneNumber is string && data.phoneNumber.size() <= 20 &&
+             data.balance is number && data.balance >= 0 && data.balance <= 100000000 &&
+             data.totalDepositedDemo is number && data.totalDepositedDemo >= 0 &&
+             data.totalWithdrawnDemo is number && data.totalWithdrawnDemo >= 0 &&
+             data.referralCode is string && data.referralCode.size() >= 1 && data.referralCode.size() <= 40 &&
+             (!('referredBy' in data) || (data.referredBy is string && data.referredBy.size() <= 40)) &&
+             data.referralCount is int && data.referralCount >= 0 &&
+             data.referralBonusEarned is number && data.referralBonusEarned >= 0 &&
+             data.banned is bool &&
+             data.role in ['USER', 'ADMIN'] &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidTransaction(data, ownerUid) {
+      return data.userId == ownerUid &&
+             data.type is string && data.type.size() >= 1 && data.type.size() <= 40 &&
+             data.amount is number && data.amount >= -100000000 && data.amount <= 100000000 &&
+             data.balanceAfter is number && data.balanceAfter >= 0 &&
+             data.description is string && data.description.size() >= 1 && data.description.size() <= 200 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.keys().hasAll(['userId', 'type', 'amount', 'balanceAfter', 'description', 'createdAt']) &&
+             data.keys().hasOnly(['userId', 'type', 'amount', 'balanceAfter', 'description', 'createdAt']);
+    }
+
+    function isValidPendingDeposit(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.username is string && data.username.size() >= 1 && data.username.size() <= 60 &&
+             data.phoneNumber is string && data.phoneNumber.size() >= 1 && data.phoneNumber.size() <= 20 &&
+             data.amount is number && data.amount > 0 && data.amount <= 1000000 &&
+             data.code is string && data.code.size() >= 1 && data.code.size() <= 40 &&
+             data.status in ['PENDING', 'APPROVED', 'REJECTED'] &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidAppConfig(data) {
+      return data.rtpRate is number && data.rtpRate >= 0.85 && data.rtpRate <= 0.99 &&
+             data.hourlyMood in ['GENEROUS', 'FAIR', 'GREEDY'] &&
+             data.autoMood is bool &&
+             (!('forcedMultiplier' in data) || (data.forcedMultiplier is number && data.forcedMultiplier >= 1.0 && data.forcedMultiplier <= 500.0)) &&
+             data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 160 &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time &&
+             data.keys().hasAll(['rtpRate', 'hourlyMood', 'autoMood', 'updatedBy', 'updatedAt']) &&
+             data.keys().hasOnly(['rtpRate', 'hourlyMood', 'autoMood', 'forcedMultiplier', 'updatedBy', 'updatedAt']);
+    }
+
+    // 1. Admin markers (never client-writable)
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && isValidId(adminUid) && request.auth.uid == adminUid;
+      allow list, create, update, delete: if false;
+    }
+
+    // 2. Users collection (PII protected: owner or admin only; only admin can list all users)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && isAdmin();
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isOwner(userId) &&
+                       isValidUser(incoming()) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().role == 'USER' &&
+                       incoming().banned == false &&
+                       incoming().balance == 100.0 &&
+                       incoming().totalDepositedDemo == 0.0 &&
+                       incoming().totalWithdrawnDemo == 0.0 &&
+                       incoming().referralCount == 0 &&
+                       incoming().referralBonusEarned == 0.0 &&
+                       incoming().keys().hasAll([
+                         'userId', 'email', 'username', 'phoneNumber', 'balance',
+                         'totalDepositedDemo', 'totalWithdrawnDemo', 'referralCode',
+                         'referralCount', 'referralBonusEarned', 'banned', 'role',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'email', 'username', 'phoneNumber', 'balance',
+                         'totalDepositedDemo', 'totalWithdrawnDemo', 'referralCode',
+                         'referredBy', 'referralCount', 'referralBonusEarned',
+                         'banned', 'role', 'createdAt', 'updatedAt'
+                       ]);
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isValidUser(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         isAdmin() ||
+                         (
+                           isOwner(userId) &&
+                           existing().banned == false &&
+                           incoming().role == existing().role &&
+                           incoming().banned == existing().banned &&
+                           incoming().email == existing().email &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'username', 'phoneNumber', 'balance',
+                             'totalDepositedDemo', 'totalWithdrawnDemo',
+                             'referredBy', 'referralCount', 'referralBonusEarned',
+                             'updatedAt'
+                           ])
+                         )
+                       );
+
+      allow delete: if isSignedIn() && isValidId(userId) && isAdmin();
+
+      // Immutable wallet transaction ledger under each user
+      match /transactions/{txId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(txId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && (isOwner(userId) || isAdmin());
+        allow create: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(txId) &&
+                         (isOwner(userId) || isAdmin()) &&
+                         isValidTransaction(incoming(), userId);
+        allow update, delete: if false;
+      }
+    }
+
+    // 3. Pending manual Paybill deposits queue
+    match /pending_deposits/{depositId} {
+      allow get: if isSignedIn() && isValidId(depositId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+
+      allow create: if isSignedIn() &&
+                       isValidId(depositId) &&
+                       isValidPendingDeposit(incoming()) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().status == 'PENDING' &&
+                       incoming().keys().hasAll([
+                         'userId', 'username', 'phoneNumber', 'amount', 'code',
+                         'status', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'username', 'phoneNumber', 'amount', 'code',
+                         'status', 'createdAt', 'updatedAt'
+                       ]);
+
+      allow update: if isSignedIn() &&
+                       isValidId(depositId) &&
+                       isAdmin() &&
+                       existing().status == 'PENDING' &&
+                       isValidPendingDeposit(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(depositId) && isAdmin();
+    }
+
+    // 4. Global game configuration controlled by admins
+    match /app_config/{configId} {
+      allow get: if isSignedIn() && isValidId(configId) && configId == 'game';
+      allow list: if false;
+      allow create, update: if isSignedIn() &&
+                               isValidId(configId) &&
+                               configId == 'game' &&
+                               isAdmin() &&
+                               isValidAppConfig(incoming());
+      allow delete: if false;
+    }
+  }
+}
