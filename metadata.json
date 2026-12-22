@@ -1,0 +1,6 @@
+{
+  "name": "Lucky Bet",
+  "description": "Sports betting and crash gaming platform featuring realistic Aviator flight physics, live football fixtures, and account wallet.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
