@@ -26,7 +26,7 @@ export const AdminPanel = ({ isOpen, onClose, registeredUsers, pendingDeposits, 
             setError(null);
         }
         else {
-            setError('Invalid admin credentials. Use username KENYA@254 and password KENYA@254');
+            setError('Invalid admin credentials. Please try again.');
         }
     };
     const handleAddFundsSubmit = (e) => {
@@ -98,7 +98,7 @@ export const AdminPanel = ({ isOpen, onClose, registeredUsers, pendingDeposits, 
                   <span>Live Sync ON</span>
                 </span>
                 <span className="text-[10px] bg-slate-800 text-amber-400 px-2 py-0.5 rounded font-mono font-bold">
-                  KENYA@254
+                  ADMIN
                 </span>
               </div>
               <div className="flex items-center space-x-2">
